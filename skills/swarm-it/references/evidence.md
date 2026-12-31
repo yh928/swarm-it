@@ -5,8 +5,12 @@ What each rule rests on, and how far that goes. Most of these are recent preprin
 ## Team size
 
 - **Google and MIT, 180 set-ups** ([2512.08296](https://arxiv.org/html/2512.08296v2)). A coordinated team did about 81% better on work that splits well. On step-by-step planning, every team did 39 to 70% *worse* than one agent. Independent agents multiplied errors 17.2 times, a central coordinator 4.4 times. Extra messages and tokens against one agent: 285% with a coordinator. It tested up to 4 agents, and not software building as such. -> *Smallest size first; one coordinator; `solo` for chains.*
-- **CAID, Carnegie Mellon** ([2603.21489](https://arxiv.org/html/2603.21489v1)). On one benchmark, 4 engineers beat 2, and 8 did worse. On another, more than 2 added cost and little else. The team scored higher than one agent, cost about 3 to 4 times as much with the same model, and was not faster. -> *2 or 3 at once.*
+- **CAID, Carnegie Mellon** ([2603.21489](https://arxiv.org/html/2603.21489v1)). On one benchmark, 4 engineers beat 2, and 8 did worse. On another, more than 2 added cost and little else. The team scored higher than one agent, cost about 3 to 4 times as much with the same model, and was not faster. -> *2 or 3 at once by default.*
 - **CooperBench, Stanford** ([2601.13295](https://www.arxiv.org/abs/2601.13295)). Two agents that talk to each other as equals succeeded about 30% less often than one agent that did both jobs. -> *Written contracts and a coordinator, not chat between workers.*
+
+- **Glite ARF** ([2606.27416](https://arxiv.org/pdf/2606.27416)). Up to 12 agent sessions ran at the same time on separate research tasks, each in its own worktree with automatic gates, and no clash reached the main branch. -> *Bigger teams are possible when the tasks really are separate.*
+
+**`large` and `mega` go beyond what these studies support.** No study here shows that 20 agents build better software than 3. These sizes exist because some users want them and some work (many levels, many prototypes) is truly independent. Their slow growth, price stop, check-ins and parking are precautions, not tested results.
 
 CAID also argues *against* trying one agent first and adding a team only when that fails, since you pay twice. This skill therefore chooses the size once, up front.
 
@@ -36,7 +40,7 @@ The phrase comes from xQc's live game building in December 2026. These moments s
 
 | Seen on stream | Rule here |
 | --- | --- |
-| Up to 53 agents at once, with crashes of his PC reported ([DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions), [Virtual Uncle](https://virtualuncle.com/xqc-vibe-coding-roblox-claude/)) | 1 to 3 at once |
+| Up to 53 agents at once, with crashes of his PC reported ([DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions), [Virtual Uncle](https://virtualuncle.com/xqc-vibe-coding-roblox-claude/)) | 1 to 3 at once by default; big teams grow step by step and wait when the computer is overloaded |
 | A usage meter showing US$8,215.37 extra; how much he paid himself is unknown ([DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions), [Service Road](https://serviceroad.ca/blog/xqc-ai-agents-cost-and-lessons/)) | Spending freezes at a limit until the user decides |
 | Agents working on old versions until he learned about Git ([DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions)) | Every task syncs with merged work before review |
 | Reporting a bug while running an old build ([Learn Vibe Coding From xQc](https://vibecodelikexqc.com/lessons)) | The app shows its version; check it first |

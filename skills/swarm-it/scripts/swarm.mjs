@@ -4,24 +4,37 @@
 //
 // Exit codes:  0 ok   1 wrong usage   2 not yet, fix something first
 //              3 STOP: spending is frozen until the USER decides
+//              4 PARKED: one task is frozen until the USER decides, the rest may go on
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const SIZES = {
   solo: { parallel: 1, launches: 6, tasks: 2, minutes: 60 },
   small: { parallel: 2, launches: 14, tasks: 5, minutes: 120 },
   team: { parallel: 3, launches: 26, tasks: 9, minutes: 180 },
+  // The two big sizes grow only as parts get finished, check in after every `pause`
+  // launches, and set a stuck task aside instead of freezing everybody.
+  large: { parallel: 8, launches: 80, tasks: 24, minutes: 300, pause: 40, parked: 3, ceiling: 16 },
+  mega: { parallel: 20, launches: 240, tasks: 60, minutes: 480, pause: 60, parked: 5, ceiling: 64 },
 };
+const ORDER = Object.keys(SIZES);
 const PER_TASK = { rounds: 3, builders: 4, checkFails: 3, conflicts: 2, sameAsk: 3 };
-const MAX_PARALLEL = 6; // even with the user's approval
+const MAX_PARALLEL = 6; // for the smaller sizes, even with the user's approval
+const START_PARALLEL = 3; // where the big sizes begin
+const MIN_FREE_MEMORY = 10; // percent
+const MAX_LOAD = 3; // waiting programs per processor core
+const MIN_FREE_DISK = 2e9; // bytes
 const IDLE_MS = 30 * 60e3; // longer gaps between commands do not count as work
 const SEVERITIES = ["blocker", "should", "nit"];
 const ROLES = ["builder", "reviewer", "tester", "scout"];
 
 const HELP = `swarm.mjs <command>
 
-  init --goal "..." --size solo|small|team [--save-existing] [--max-tokens N]
+  init --goal "..." --size solo|small|team|large|mega [--save-existing]
+       [--max-tokens N] [--user-said "..."]   (large and mega need --user-said)
+  resize --size large --user-said "..."      grow a running team
   config [--verify "cmd"] [--setup "cmd"]
   task add --id T1 --title "..." --owns "src/a/**,src/b.js" [--deps T0]
   task own --id T1 --add "path"      task drop --id T1 --why "..."
@@ -36,7 +49,7 @@ const HELP = `swarm.mjs <command>
   review close --task T1             review keys
   merge --task T1
   release --note "..."               restore --to v0.1
-  approve --decision continue|accept|drop|finish --user-said "..."
+  approve --decision continue|accept|drop|finish --user-said "..." [--task T1]
   unmute --element "file#thing" --user-said "..."
   parallel --to N --user-said "..."
   finish [--adopt | --keep-separate]  status      report`;
@@ -117,12 +130,21 @@ function withLock(fn) {
     try { fs.mkdirSync(lock); break; } catch {
       let age = 0;
       try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
-      if (age > 15 * 60e3) { fs.rmSync(lock, { recursive: true, force: true }); continue; }
+      if (age > 5 * 60e3) { fs.rmSync(lock, { recursive: true, force: true }); continue; }
       if (Date.now() > until) blocked("another Swarm It command is still running. Wait and try again.");
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
     }
   }
   try { return fn(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+}
+
+// One step: take the lock, read the ledger, act, write it back, even after a stop.
+function tx(fn) {
+  return withLock(() => {
+    const s = load();
+    tick(s);
+    try { return fn(s); } finally { save(s); }
+  });
 }
 
 // ---------- stopping ----------
@@ -132,6 +154,7 @@ const OPTIONS = {
   loop: ["accept", "drop", "finish"], same_ask: ["continue", "accept", "drop", "finish"],
   check_fails: ["continue", "drop", "finish"], conflicts: ["continue", "drop", "finish"],
   builders: ["continue", "drop", "finish"], agents_failing: ["continue", "finish"],
+  price: ["continue", "finish"], checkpoint: ["continue", "finish"], parked: ["finish"],
 };
 const MEANING = {
   continue: "keep going, with a small extra allowance (this costs more)",
@@ -145,17 +168,33 @@ function stopText(s) {
     `STOP (${st.code}${st.task ? `, ${st.task}` : ""}): ${st.message}`,
     `Used so far: ${usageLine(s)}`,
     "Spending is frozen. Start no agent and no review. Ask the USER, in plain words and in their language, to choose:",
+    ...(st.code === "parked" ? ["Decide each stuck task (work goes on once fewer are stuck):", ...parked(s).map(parkedLine), "Or for everything:"] : []),
     ...OPTIONS[st.code].map((o) => `  - ${o}: ${MEANING[o]}`),
     'Then wait. Only after their answer: approve --decision <choice> --user-said "<their words>"',
   ].join("\n");
 }
+const big = (s) => Boolean(SIZES[s.size].pause);
+const parked = (s) => Object.entries(s.tasks).filter(([, t]) => t.state === "active" && t.parked);
+const parkedLine = ([id, t]) => `  ${id} (${t.title}): ${t.parked.message}\n    choices: ${OPTIONS[t.parked.code].filter((o) => o !== "finish").join(", ")}  ->  approve --task ${id} --decision <choice> --user-said "<their words>"`;
+const parkedText = (entry) => `PARKED: nothing more is spent on this task until the USER decides. Other tasks may go on. Ask soon, in plain words:\n${parkedLine(entry)}`;
 function stop(s, code, message, task) {
+  if (task && big(s)) {
+    const t = s.tasks[task];
+    t.parked = { code, message, at: new Date().toISOString() };
+    s.stops.push({ ...t.parked, task });
+    if (parked(s).length >= SIZES[s.size].parked) stop(s, "parked", `${parked(s).length} tasks are stuck at the same time, so something bigger may be wrong.`);
+    throw new Exit(4, parkedText([task, t]));
+  }
   s.status = "stopped";
   s.stop = { code, message, task: task || null, at: new Date().toISOString() };
   s.stops.push(s.stop);
   throw new Exit(3, stopText(s));
 }
 const minutesUsed = (s) => Math.round(s.used.ms / 60e3);
+function limitsOf(size) {
+  const { parallel, launches, tasks, minutes, pause } = SIZES[size];
+  return { parallel, launches, tasks, minutes, pauseAt: pause || 0 };
+}
 function usageLine(s) {
   const t = s.limits.tokens ? `, ${s.used.tokens}/${s.limits.tokens} reported tokens` : s.used.tokens ? `, ${s.used.tokens} reported tokens` : "";
   return `${s.used.launches}/${s.limits.launches} agent launches, ${minutesUsed(s)}/${s.limits.minutes} working minutes${t}`;
@@ -207,8 +246,13 @@ function getTask(s, id) {
 const activeTask = (s, id) => {
   const t = getTask(s, id);
   if (t.state !== "active") blocked(`${id} is ${t.state}, not active.`);
+  if (t.parked) throw new Exit(4, parkedText([id, t]));
+  if (t.working && t.working !== process.pid && alive(t.working)) blocked(`a command for ${id} is still running.`);
   return t;
 };
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
 const outAgents = (s) => s.agents.filter((a) => !a.back);
 const busy = (s, id) => outAgents(s).filter((a) => a.task === id);
 function ownershipClash(s, id, owns) {
@@ -219,6 +263,18 @@ function ownershipClash(s, id, owns) {
   return null;
 }
 
+// ---------- how many may work right now ----------
+const mergedCount = (s) => Object.values(s.tasks).filter((t) => t.state === "merged").length;
+const allowedNow = (s) => (big(s) && !s.noRamp ? Math.min(s.limits.parallel, Math.max(START_PARALLEL, 2 * mergedCount(s))) : s.limits.parallel);
+function overloaded() {
+  // macOS counts its file cache as used memory, so only the load is meaningful there.
+  const free = Math.min(process.platform === "darwin" ? 100 : (os.freemem() / os.totalmem()) * 100, Number(process.env.SWARM_TEST_FREE_MEMORY ?? 100));
+  const load = os.loadavg()[0] / Math.max(1, os.cpus().length); // always 0 on Windows
+  if (free < MIN_FREE_MEMORY) return `only ${Math.round(free)}% of the computer's memory is free`;
+  if (load > MAX_LOAD) return "the computer's processor is overloaded";
+  return null;
+}
+
 // ---------- automatic checks ----------
 function runShell(cmd, cwd) {
   const r = spawnSync(cmd, { cwd, shell: true, encoding: "utf8", timeout: 10 * 60e3, maxBuffer: 64e6, env: { ...process.env, CI: "1" } });
@@ -226,8 +282,11 @@ function runShell(cmd, cwd) {
   const slow = r.error && r.error.code === "ETIMEDOUT" ? "\n(the command did not end within 10 minutes)" : "";
   return { ok: r.status === 0, tail: out.split("\n").slice(-25).join("\n") + slow };
 }
-function check(s, id) {
+// Checks run outside the lock, so that a slow one does not hold up the other tasks.
+function checkBefore(s, id) {
+  mayWork(s);
   const t = activeTask(s, id), wt = t.dir;
+  if (busy(s, id).length) blocked(`${busy(s, id)[0].id} is still working on ${id}. Record its return first.`);
   if (!s.verify) blocked('no automatic check is set. Run: config --verify "<command that ends by itself>"');
   if (dirty(wt)) blocked(`${id} has uncommitted files. The builder must commit them in ${wt}.`);
   if (head(wt) === t.from) blocked(`${id} has no commits yet.`);
@@ -248,9 +307,15 @@ function check(s, id) {
     .filter((f) => !t.owns.some((o) => matches(f, o)));
   if (strays.length) blocked(`${id} changed files it does not own: ${strays.join(", ")}\nMove the change out, or run: task own --id ${id} --add <path>`);
 
-  if (t.checked === head(wt) && t.checkedWith === s.verify) return t; // same code, same check
-  const r = runShell(s.verify, wt);
+  if (t.checked === head(wt) && t.checkedWith === s.verify) return { done: true };
+  t.working = process.pid;
+  return { cmd: s.verify, dir: wt, commit: head(wt), wasReviewed };
+}
+function checkAfter(s, id, job, r) {
+  const t = getTask(s, id), wt = t.dir;
+  t.working = null;
   if (dirty(wt)) blocked(`the check left new or changed files in ${wt}. Commit them or add them to .gitignore.`);
+  if (head(wt) !== job.commit) blocked(`${id} changed while it was being checked. Run it again.`);
   if (!r.ok) {
     t.checkFails++;
     if (t.checkFails >= PER_TASK.checkFails + t.extra) stop(s, "check_fails", `${id} failed its automatic check ${t.checkFails} times in a row.`, id);
@@ -258,18 +323,25 @@ function check(s, id) {
   }
   t.checkFails = 0;
   t.resolving = false;
-  t.checked = head(wt);
-  t.checkedWith = s.verify;
-  if (wasReviewed) t.reviewed = t.checked; // only already-reviewed work was added by the sync
-  return t;
+  t.checked = job.commit;
+  t.checkedWith = job.cmd;
+  if (job.wasReviewed) t.reviewed = t.checked; // only already-reviewed work was added by the sync
+}
+function runCheck(id) {
+  const job = tx((s) => checkBefore(s, id));
+  if (job.done) return;
+  const r = runShell(job.cmd, job.dir);
+  tx((s) => checkAfter(s, id, job, r));
 }
 
 // ---------- commands ----------
-const cmd = {};
+const cmd = {}; // run as one step
+const phased = {}; // take the lock only for their short parts
 
 cmd.init = (_, opt) => {
   const [goal, size] = need(opt, "goal", "size");
-  if (!SIZES[size]) usage("--size must be solo, small or team");
+  if (!SIZES[size]) usage(`--size must be ${ORDER.join(", ")}`);
+  if (SIZES[size].pause) need(opt, "user-said"); // big teams only when the user asked for one
   const cwd = process.cwd();
   let fresh = false;
   if (!locate()) { git(["init", "-b", "main"], cwd); locate(); }
@@ -311,14 +383,16 @@ cmd.init = (_, opt) => {
     const s = {
       version: 1, goal, size, status: "running", stop: null, stops: [],
       base, integration: git(["symbolic-ref", "--short", "HEAD"], ROOT),
-      limits: { ...SIZES[size], tokens: opt["max-tokens"] ? count(opt["max-tokens"], "--max-tokens") : 0 },
+      limits: { ...limitsOf(size), tokens: opt["max-tokens"] ? count(opt["max-tokens"], "--max-tokens") : 0 },
+      priced: false, noRamp: false,
       used: { launches: 0, ms: 0, tokens: 0 }, lastTick: Date.now(),
       agents: [], tasks: {}, findings: old ? old.findings.map((f) => ({ ...f, task: `earlier:${f.task}` })) : [],
-      muted: old ? old.muted : {}, approvals: [], versions: old ? old.versions : [],
+      muted: old ? old.muted : {},
+      approvals: SIZES[size].pause ? [{ code: "size", decision: size, said: opt["user-said"], at: new Date().toISOString() }] : [], versions: old ? old.versions : [],
       verify: old ? old.verify : "", setup: old ? old.setup : "",
     };
     save(s);
-    return `Ready. Size ${size}: at most ${s.limits.parallel} agent(s) at once, ${s.limits.launches} launches, ${s.limits.tasks} tasks, ${s.limits.minutes} working minutes, ${PER_TASK.rounds} review rounds per task.\nWork is collected on branch ${s.integration}.`;
+    return `Ready. Size ${size}: at most ${s.limits.parallel} agent(s) at once, ${s.limits.launches} launches, ${s.limits.tasks} tasks, ${s.limits.minutes} working minutes, ${PER_TASK.rounds} review rounds per task.${big(s) ? `\nThe team starts with ${START_PARALLEL} at once and grows as parts are finished. The user is asked after the first part and after every ${SIZES[size].pause} launches.` : ""}\nWork is collected on branch ${s.integration}.`;
   });
 };
 
@@ -364,24 +438,33 @@ cmd.task = (s, opt, [, action]) => {
   usage("task add | own | drop");
 };
 
-cmd.start = (s, opt) => {
-  maySpend(s);
+phased.start = (opt) => {
   const [id] = need(opt, "task");
-  const t = getTask(s, id);
-  if (t.state !== "planned") blocked(`${id} is already ${t.state}.`);
-  const waiting = t.deps.filter((d) => s.tasks[d].state !== "merged");
-  if (waiting.length) blocked(`${id} waits for ${waiting.join(", ")}.`);
-  const clash = ownershipClash(s, id, t.owns);
-  if (clash) blocked(`${clash}. Run them one after the other, or split the files differently.`);
-  git(["worktree", "add", "-b", t.branch, t.dir, s.integration], ROOT);
-  t.from = head(t.dir);
-  t.state = "active";
+  const job = tx((s) => {
+    maySpend(s);
+    const t = getTask(s, id);
+    if (t.state !== "planned") blocked(`${id} is already ${t.state}.`);
+    const waiting = t.deps.filter((d) => s.tasks[d].state !== "merged");
+    if (waiting.length) blocked(`${id} waits for ${waiting.join(", ")}.`);
+    const clash = ownershipClash(s, id, t.owns);
+    if (clash) blocked(`${clash}. Run them one after the other, or split the files differently.`);
+    if (fs.statfsSync) {
+      const d = fs.statfsSync(ROOT);
+      if (d.bavail * d.bsize < MIN_FREE_DISK) blocked("the disk is nearly full, and every task needs its own copy of the project. Merge finished tasks first or ask the user to free some space.");
+    }
+    git(["worktree", "add", "-b", t.branch, t.dir, s.integration], ROOT);
+    t.from = head(t.dir);
+    t.state = "active";
+    t.working = s.setup ? process.pid : null;
+    return { setup: s.setup, dir: t.dir, branch: t.branch, owns: t.owns };
+  });
   let extra = "";
-  if (s.setup) {
-    const r = runShell(s.setup, t.dir);
+  if (job.setup) {
+    const r = runShell(job.setup, job.dir);
     if (!r.ok) extra = `\nWARNING: the setup command failed:\n${r.tail}`;
+    tx((s) => { s.tasks[id].working = null; });
   }
-  return `${id} is ready.\nfolder: ${t.dir}\nbranch: ${t.branch}\nowns: ${t.owns.join(", ")}${extra}`;
+  return `${id} is ready.\nfolder: ${job.dir}\nbranch: ${job.branch}\nowns: ${job.owns.join(", ")}${extra}`;
 };
 
 cmd.launch = (s, opt) => {
@@ -391,10 +474,15 @@ cmd.launch = (s, opt) => {
   const id = typeof opt.task === "string" ? opt.task : null;
   if ((role === "builder" || role === "reviewer") && !id) usage(`a ${role} needs --task`);
   const t = id ? activeTask(s, id) : null;
-  if (outAgents(s).length >= s.limits.parallel) blocked(`${s.limits.parallel} agent(s) are already working, which is the limit. Wait for one to return. Do not raise the limit yourself.`);
+  const now = allowedNow(s), out = outAgents(s).length;
+  if (out >= now) blocked(`${out} agent(s) are already working, which is the limit${now < s.limits.parallel ? " for now. It grows as parts are merged" : ""}. Wait for one to return. Do not raise the limit yourself.`);
+  const strain = out >= START_PARALLEL ? overloaded() : null;
+  if (strain) blocked(`${strain}, with ${out} agents working. Start no more until one returns, or the computer may freeze.`);
   if (t && busy(s, id).length) blocked(`${busy(s, id)[0].id} is still working on ${id}. One agent per worktree.`);
   if (role === "reviewer" && !(t.rounds.length && t.rounds.at(-1).state === "open")) blocked(`open the round first: review open --task ${id}`);
   if (s.used.launches >= s.limits.launches) stop(s, "launches", `The team has used all ${s.limits.launches} agent launches.`);
+  if (big(s) && !s.priced && mergedCount(s) > 0) stop(s, "price", `The first part is finished, using ${s.used.launches} agent launches. Before the team grows, look at the real cost so far on the AI provider's usage page and multiply it: up to ${s.limits.launches} launches are planned.`);
+  if (s.limits.pauseAt && s.used.launches >= s.limits.pauseAt) stop(s, "checkpoint", `Planned check-in after ${s.used.launches} launches: ${mergedCount(s)} parts finished, newest version ${s.versions.at(-1)?.name || "none yet"}.`);
   if (role === "builder" && t.builders >= PER_TASK.builders + t.extra) stop(s, "builders", `${id} was handed to a builder ${t.builders} times and is still not done.`, id);
   if (role === "builder") t.builders++;
   s.used.launches++;
@@ -416,14 +504,15 @@ cmd.return = (s, opt) => {
   if (opt.tokens !== undefined) s.used.tokens += count(opt.tokens, "--tokens");
   const done = s.agents.filter((x) => x.back && !x.forgiven).sort((x, y) => (x.back < y.back ? -1 : 1)).slice(-3);
   if (s.status === "running" && done.length === 3 && done.every((x) => x.result === "fail")) stop(s, "agents_failing", "Three agents in a row came back without a usable result.");
+  const recent = s.agents.filter((x) => x.back && !x.forgiven).sort((x, y) => (x.back < y.back ? -1 : 1)).slice(-10);
+  const bad = recent.filter((x) => x.result === "fail").length;
+  if (s.status === "running" && recent.length === 10 && bad >= 5) stop(s, "agents_failing", `${bad} of the last 10 agents came back without a usable result.`);
   return `${aid} returned (${result}). ${usageLine(s)}`;
 };
 
-cmd.check = (s, opt) => {
-  mayWork(s);
+phased.check = (opt) => {
   const [id] = need(opt, "task");
-  if (busy(s, id).length) blocked(`${busy(s, id)[0].id} is still working on ${id}. Record its return first.`);
-  check(s, id);
+  runCheck(id);
   return `${id} passed the automatic check.`;
 };
 
@@ -538,21 +627,29 @@ cmd.review = (s, opt, [, action]) => {
 };
 
 // ---------- merging and versions ----------
-cmd.merge = (s, opt) => {
-  mayWork(s);
+phased.merge = (opt) => {
   const [id] = need(opt, "task");
-  const t = activeTask(s, id);
-  if (busy(s, id).length) blocked(`${busy(s, id)[0].id} is still working on ${id}.`);
-  if (git(["symbolic-ref", "--short", "HEAD"], ROOT, { ok: true }) !== s.integration) blocked(`the main folder is not on ${s.integration}.`);
-  if (dirty(ROOT)) blocked(`the main folder has unsaved changes. Commit them or ask the user. Never throw them away.`);
-  check(s, id);
-  if (t.reviewed !== t.checked) blocked(`${id} has changes that no reviewer has passed. Run: review open --task ${id}`);
-  git([...commitArgs(ROOT), "merge", "--no-ff", "-m", `${id}: ${t.title}`, t.branch], ROOT);
-  t.state = "merged";
-  t.merge = head(ROOT);
-  const gone = git(["worktree", "remove", t.dir], ROOT, { ok: true }) !== null;
-  if (gone) git(["branch", "-d", t.branch], ROOT, { ok: true });
-  return `${id} is merged.${gone ? "" : ` Its folder ${t.dir} could not be removed and was left in place.`}`;
+  const ready = (s) => {
+    mayWork(s);
+    const t = activeTask(s, id);
+    if (busy(s, id).length) blocked(`${busy(s, id)[0].id} is still working on ${id}.`);
+    if (git(["symbolic-ref", "--short", "HEAD"], ROOT, { ok: true }) !== s.integration) blocked(`the main folder is not on ${s.integration}.`);
+    if (dirty(ROOT)) blocked(`the main folder has unsaved changes. Commit them or ask the user. Never throw them away.`);
+    return t;
+  };
+  tx(ready);
+  runCheck(id);
+  return tx((s) => {
+    const t = ready(s);
+    if (t.reviewed !== t.checked) blocked(`${id} has changes that no reviewer has passed. Run: review open --task ${id}`);
+    if (head(t.dir) !== t.checked || !isAncestor(s.integration, "HEAD", t.dir)) blocked("another part was merged in the meantime. Run merge again.");
+    git([...commitArgs(ROOT), "merge", "--no-ff", "-m", `${id}: ${t.title}`, t.branch], ROOT);
+    t.state = "merged";
+    t.merge = head(ROOT);
+    const gone = git(["worktree", "remove", t.dir], ROOT, { ok: true }) !== null;
+    if (gone) git(["branch", "-d", t.branch], ROOT, { ok: true });
+    return `${id} is merged.${gone ? "" : ` Its folder ${t.dir} could not be removed and was left in place.`}`;
+  });
 };
 
 cmd.release = (s, opt) => {
@@ -583,18 +680,28 @@ cmd.restore = (s, opt) => {
 // ---------- the user's decisions ----------
 cmd.approve = (s, opt) => {
   const [decision, said] = need(opt, "decision", "user-said");
-  if (s.status !== "stopped") blocked("nothing is waiting for a decision.");
-  const { code, task } = s.stop;
+  const one = typeof opt.task === "string" ? getTask(s, opt.task) : null;
+  if (one && !(one.parked && one.state === "active")) blocked(`${opt.task} is not waiting for a decision.`);
+  if (one && decision === "finish") usage("finish is for the whole project. For one task choose continue, accept or drop");
+  if (!one && s.status !== "stopped") blocked("nothing is waiting for a decision.");
+  const { code, task } = one ? { code: one.parked.code, task: opt.task } : s.stop;
   if (!OPTIONS[code].includes(decision)) usage(`for this stop the user can choose: ${OPTIONS[code].join(", ")}`);
   const t = task ? s.tasks[task] : null;
   if (decision === "drop" && busy(s, task).length) blocked(`${busy(s, task)[0].id} is still working on ${task}. Record its return first.`);
   s.approvals.push({ code, task, decision, said, at: new Date().toISOString() });
-  s.stop = null;
-  s.status = decision === "finish" ? "wrapping" : "running";
+  if (one) {
+    one.parked = null;
+    if (s.stop?.code === "parked" && parked(s).length < SIZES[s.size].parked) { s.stop = null; s.status = "running"; }
+  } else {
+    s.stop = null;
+    s.status = decision === "finish" ? "wrapping" : "running";
+  }
   s.lastTick = Date.now();
   const base = SIZES[s.size];
   if (decision === "continue") {
     if (code === "launches") s.limits.launches += Math.ceil(base.launches / 2);
+    if (code === "price") s.priced = true;
+    if (code === "checkpoint") s.limits.pauseAt = s.used.launches + base.pause;
     if (code === "minutes") s.limits.minutes = minutesUsed(s) + base.minutes / 2;
     if (code === "tokens") s.limits.tokens = s.used.tokens + Math.ceil(s.limits.tokens / 2);
     if (code === "tasks") s.limits.tasks += 2;
@@ -607,7 +714,7 @@ cmd.approve = (s, opt) => {
     t.reviewed = head(t.dir);
   }
   if (decision === "drop") { t.state = "dropped"; t.dropped = `user: ${said}`; }
-  return `Recorded: ${decision}. ${s.status === "wrapping" ? "Merge what already passed, drop the rest, then run finish." : "Work may go on."}\n${usageLine(s)}`;
+  return `Recorded: ${decision}. ${s.status === "wrapping" ? "Merge what already passed, drop the rest, then run finish." : s.status === "stopped" ? `Still stopped:\n${stopText(s)}` : "Work may go on."}\n${usageLine(s)}`;
 };
 
 cmd.unmute = (s, opt) => {
@@ -623,10 +730,27 @@ cmd.unmute = (s, opt) => {
 cmd.parallel = (s, opt) => {
   const [to, said] = need(opt, "to", "user-said");
   const n = count(to, "--to");
-  if (n > MAX_PARALLEL) usage(`more than ${MAX_PARALLEL} agents at once is not supported: results get worse and cost goes up`);
+  const top = SIZES[s.size].ceiling || MAX_PARALLEL;
+  if (n > top) usage(`size ${s.size} allows at most ${top} agents at once${s.size === "mega" ? "" : ". A bigger size needs resize"}`);
   s.limits.parallel = n;
+  s.noRamp = true; // the user named a number, so there is no slow start
   s.approvals.push({ code: "parallel", decision: String(n), said, at: new Date().toISOString() });
   return `Up to ${n} agent(s) may work at once.`;
+};
+
+cmd.resize = (s, opt) => {
+  mayWork(s);
+  if (s.status === "wrapping") blocked("the user chose to wrap up.");
+  const [size, said] = need(opt, "size", "user-said");
+  if (!SIZES[size]) usage(`--size must be ${ORDER.join(", ")}`);
+  if (ORDER.indexOf(size) <= ORDER.indexOf(s.size)) usage(`the size is already ${s.size}. To slow down, use: parallel --to N`);
+  const next = limitsOf(size);
+  for (const k of ["parallel", "launches", "tasks", "minutes"]) s.limits[k] = Math.max(s.limits[k], next[k]);
+  s.size = size;
+  s.limits.pauseAt = next.pauseAt ? s.used.launches + next.pauseAt : 0;
+  s.priced = mergedCount(s) > 0; // the user has just been told the cost so far
+  s.approvals.push({ code: "resize", decision: size, said, at: new Date().toISOString() });
+  return `The team is now ${size}: ${allowedNow(s)} at once for now, up to ${s.limits.parallel}. ${usageLine(s)}`;
 };
 
 cmd.finish = (s, opt) => {
@@ -654,14 +778,15 @@ cmd.finish = (s, opt) => {
 };
 
 cmd.status = (s) => {
-  const out = [`Goal: ${s.goal}`, `State: ${s.status}, size ${s.size}`, `Used: ${usageLine(s)}`, `Check command: ${s.verify || "(not set)"}`];
+  const out = [`Goal: ${s.goal}`, `State: ${s.status}, size ${s.size}, ${outAgents(s).length} of ${allowedNow(s)} agents working`, `Used: ${usageLine(s)}`, `Check command: ${s.verify || "(not set)"}`];
   for (const [id, t] of Object.entries(s.tasks)) {
     const who = busy(s, id).map((a) => `${a.id} ${a.role}`).join(", ");
     const r = t.rounds.at(-1);
-    out.push(`  ${id} ${t.state}: ${t.title}${r ? `, review ${r.n} ${r.state}` : ""}${who ? `, ${who} working` : ""}`);
+    out.push(`  ${id} ${t.state}${t.state === "active" && t.parked ? " (PARKED, ask the user)" : ""}: ${t.title}${r ? `, review ${r.n} ${r.state}` : ""}${who ? `, ${who} working` : ""}`);
   }
   if (Object.keys(s.muted).length) out.push(`Muted: ${Object.keys(s.muted).join(", ")}`);
   if (s.status === "stopped") out.push("", stopText(s));
+  else if (parked(s).length) out.push("", "Waiting for the user:", ...parked(s).map(parkedLine));
   return out.join("\n");
 };
 
@@ -687,14 +812,11 @@ function main() {
   const { pos, opt } = parse(process.argv.slice(2));
   const name = pos[0];
   if (!name || name === "help" || opt.help) { console.log(HELP); return 0; }
-  if (!Object.hasOwn(cmd, name)) usage(`unknown command ${name}. Try: help`);
+  if (!Object.hasOwn(cmd, name) && !Object.hasOwn(phased, name)) usage(`unknown command ${name}. Try: help`);
   if (name === "init") { console.log(cmd.init(null, opt)); return 0; }
   if (!locate()) blocked("Swarm It has not been set up here. Run `init` first.");
-  return withLock(() => {
-    const s = load();
-    tick(s);
-    try { console.log(cmd[name](s, opt, pos)); return 0; } finally { save(s); }
-  });
+  console.log(phased[name] ? phased[name](opt) : tx((s) => cmd[name](s, opt, pos)));
+  return 0;
 }
 try { process.exitCode = main(); } catch (e) {
   if (!(e instanceof Exit)) throw e;

@@ -29,6 +29,8 @@ Other worlds that work: a pit crew, a heist team, a band recording an album, an 
 - **Flip:** "The taster said 'more salt', and now says 'less salt'. She no longer gets a vote on salt." *Really: the advice about jump height reversed itself, so it is ignored from now on. The jump stays as it is.*
 - **Combining:** "Both dishes are on one plate and they go together." *Really: both parts are combined and the check passes.*
 - **New version:** "Taste it! And the full recipe is in the freezer." *Really: open index.html; you should see version 0.2. You can always come back to it.*
+- **Growing (big team):** "The first dish sold out, so we're opening a second row of stoves." *Really: four parts are finished, so up to eight helpers may now work at once.*
+- **Parked (big team):** "One pan is off the heat. The other seven keep cooking." *Really: the shop screen is on hold until you decide. Everything else goes on.*
 - **Stop:** "I've locked the pantry." *Really: 14 of 14 agent runs are used. Nothing more is spent until you choose.*
 
 ## 예시 문장 (한국어, 주방)
@@ -39,6 +41,8 @@ Other worlds that work: a pit crew, a heist team, a band recording an album, an 
 - **뒤집힘:** "아까는 '싱겁다', 지금은 '짜다'. 이 시식 담당은 이제 소금에 발언권이 없습니다." *실제로는: 점프 높이에 대한 지적이 정반대로 바뀌어서 앞으로 무시합니다. 점프는 지금 그대로 둡니다.*
 - **합치기:** "두 요리를 한 접시에 올렸는데 싸우지 않네요." *실제로는: 두 부분을 합쳤고 자동 검사도 통과했습니다.*
 - **새 버전:** "맛보세요! 레시피는 통째로 냉동실에 넣어뒀습니다." *실제로는: index.html을 열면 화면에 0.2라고 보여야 합니다. 언제든 이 상태로 돌아올 수 있어요.*
+- **확장 (큰 팀):** "첫 요리가 다 팔렸으니 화구를 한 줄 더 켭니다." *실제로는: 네 부분이 끝나서 이제 도우미가 여덟까지 동시에 일할 수 있습니다.*
+- **보류 (큰 팀):** "팬 하나만 불에서 내렸습니다. 나머지 일곱은 계속 볶는 중이에요." *실제로는: 상점 화면은 결정해 주실 때까지 멈춰 두고, 나머지는 계속 진행합니다.*
 - **멈춤:** "식재료 창고를 잠갔습니다." *실제로는: 에이전트 실행 14번을 모두 썼습니다. 고르실 때까지 비용이 드는 일은 하지 않습니다.*
 
 ## Bad and good

@@ -1,7 +1,7 @@
 // Run with: node --test tests/swarm.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawnSync, spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,7 @@ function project({ size = "small", existing = false } = {}) {
     reviewed: (id) => { p.run(["check", "--task", id]); p.run(["review", "open", "--task", id]); p.run(["review", "close", "--task", id]); },
   };
   if (existing) { p.git(["init", "-b", "main"]); p.write(null, "old.txt", "old"); p.git(["add", "-A"]); p.git(["commit", "-m", "old"]); }
-  p.run(["init", "--goal", "a game", "--size", size]);
+  p.run(["init", "--goal", "a game", "--size", size, ...(["large", "mega"].includes(size) ? ["--user-said", "go big"] : [])]);
   p.run(["config", "--verify", 'node -e "process.exit(require(\'fs\').existsSync(\'broken\')?1:0)"']);
   return p;
 }
@@ -295,4 +295,103 @@ test("commands work from inside a worktree and refuse nonsense", () => {
   p.run(["constructor"], 1);
   p.run(["launch", "--role", "king"], 1);
   p.run(["launch", "--role", "reviewer", "--task", "T0"], 2);
+});
+
+const scouts = (p, n, from) => { for (let i = 0; i < n; i++) p.run(["launch", "--role", "scout"]); return Array.from({ length: n }, (_, i) => `A${from + i}`); };
+const back = (p, ids) => ids.forEach((a) => p.run(["return", "--agent", a, "--result", "ok"]));
+const ship = (p, id) => { p.task(id, `${id}/`); p.run(["start", "--task", id]); p.write(id, `${id}/x.js`, id); p.reviewed(id); p.run(["merge", "--task", id]); };
+
+test("a big team needs the user's words, starts small, shows the price, then grows with results", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-"));
+  const p = project({ size: "large" });
+  p.run(["init", "--goal", "g", "--size", "mega"], 1, dir);
+  scouts(p, 3, 1);
+  assert.match(p.run(["launch", "--role", "scout"], 2), /grows as parts are merged/);
+  back(p, ["A1", "A2", "A3"]);
+  ship(p, "T0");
+  assert.match(p.run(["launch", "--role", "scout"], 3), /STOP \(price\)/);
+  p.run(["approve", "--decision", "continue", "--user-said", "ok"]);
+  for (let i = 1; i < 4; i++) ship(p, `T${i}`);
+  scouts(p, 8, 4); // 4 merged parts: all 8 may work
+  p.run(["launch", "--role", "scout"], 2);
+  assert.match(p.run(["status"]), /8 of 8 agents working/);
+});
+
+test("a big team checks in after every instalment", () => {
+  const p = project({ size: "large" });
+  for (let i = 1; i <= 40; i++) back(p, scouts(p, 1, i));
+  assert.match(p.run(["launch", "--role", "scout"], 3), /STOP \(checkpoint\)/);
+  p.run(["approve", "--decision", "continue", "--user-said", "ok"]);
+  for (let i = 41; i <= 80; i++) back(p, scouts(p, 1, i));
+  assert.match(p.run(["launch", "--role", "scout"], 3), /STOP \(launches\)/);
+});
+
+test("in a big team a stuck task is parked while others go on; several stuck tasks stop everything", () => {
+  const p = project({ size: "large" });
+  for (const id of ["T1", "T2", "T3", "T4"]) { p.task(id, `${id}/`); }
+  p.run(["config", "--verify", 'node -e "process.exit(require(\'fs\').existsSync(\'T4\')?0:1)"']);
+  const fail = (id, last) => {
+    p.run(["start", "--task", id]);
+    p.write(id, `${id}/x.js`, "1");
+    p.run(["check", "--task", id], 2); p.run(["check", "--task", id], 2); p.run(["check", "--task", id], last);
+  };
+  fail("T1", 4);
+  assert.match(p.run(["launch", "--role", "builder", "--task", "T1"], 4), /PARKED/);
+  p.run(["start", "--task", "T4"]); p.write("T4", "T4/x.js", "1"); p.reviewed("T4"); // others go on
+  fail("T2", 4);
+  assert.match(p.run(["status"]), /Waiting for the user/);
+  fail("T3", 3);
+  p.run(["merge", "--task", "T4"], 3);
+  p.run(["approve", "--task", "T1", "--decision", "finish", "--user-said", "x"], 1);
+  p.run(["approve", "--task", "T1", "--decision", "drop", "--user-said", "leave it out"]);
+  p.run(["merge", "--task", "T4"]);
+  p.run(["approve", "--task", "T2", "--decision", "continue", "--user-said", "try again"]);
+  p.run(["check", "--task", "T2"]); // T4 brought what was missing
+  p.run(["finish"], 2);
+  p.run(["task", "drop", "--id", "T2", "--why", "x"]);
+  p.run(["task", "drop", "--id", "T3", "--why", "x"]);
+  p.run(["finish"]);
+});
+
+test("growing a running team, naming a number, and the ceiling of each size", () => {
+  const p = project({ size: "solo" });
+  p.run(["resize", "--size", "large"], 1);
+  p.run(["resize", "--size", "large", "--user-said", "bigger"]);
+  p.run(["resize", "--size", "small", "--user-said", "x"], 1);
+  p.run(["parallel", "--to", "17", "--user-said", "x"], 1);
+  p.run(["parallel", "--to", "12", "--user-said", "12 please"]);
+  scouts(p, 12, 1); // no slow start when the user named a number
+  p.run(["launch", "--role", "scout"], 2);
+  assert.match(p.run(["report"]), /resize: large \("bigger"\)/);
+});
+
+test("an overloaded computer gets no more agents, but never blocks a small team", () => {
+  process.env.SWARM_TEST_FREE_MEMORY = "5";
+  try {
+    const q = project({ size: "large" });
+    q.run(["parallel", "--to", "10", "--user-said", "10"]);
+    scouts(q, 3, 1);
+    assert.match(q.run(["launch", "--role", "scout"], 2), /memory is free/);
+  } finally { delete process.env.SWARM_TEST_FREE_MEMORY; }
+});
+
+test("half of the last ten agents failing stops the team", () => {
+  const p = project({ size: "large" });
+  for (let i = 1; i <= 10; i++) { p.run(["launch", "--role", "scout"]); p.run(["return", "--agent", `A${i}`, "--result", i % 2 ? "ok" : "fail"], i === 10 ? 3 : 0); }
+});
+
+test("a slow check does not hold up other tasks, and its own task is protected meanwhile", async () => {
+  const p = project({ size: "team" });
+  p.task("T1", "a/"); p.task("T2", "b/");
+  p.run(["start", "--task", "T1"]); p.run(["start", "--task", "T2"]);
+  p.write("T1", "a/x", "1"); p.write("T2", "b/x", "1");
+  p.run(["config", "--verify", 'node -e "setTimeout(()=>{},3000)"']);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+  const slow = ["T1", "T2"].map((id) => new Promise((done) => spawn("node", [SCRIPT, "check", "--task", id], { cwd: p.dir, env }).on("close", done)));
+  await new Promise((r) => setTimeout(r, 1200));
+  const t0 = Date.now();
+  p.run(["launch", "--role", "scout"]);
+  assert.match(p.run(["launch", "--role", "builder", "--task", "T1"], 2), /still running/);
+  assert.ok(Date.now() - t0 < 1500);
+  assert.deepEqual(await Promise.all(slow), [0, 0]);
 });

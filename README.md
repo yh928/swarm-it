@@ -2,7 +2,7 @@
 
 **English** | [한국어](README.ko.md)
 
-Say **"Swarm It"** and a small team of AI coding agents builds your game, app, website or tool. You do not need to know anything about code.
+Say **"Swarm It"** and a team of AI coding agents builds your game, app, website or tool. You do not need to know anything about code.
 
 > **Unofficial fan-named project.** "Swarm It" is a catchphrase that streamer xQc (Félix Lengyel) coined and made famous while building games with AI on stream in December 2026. This repository was **not made, sponsored, approved or reviewed by xQc**, his team, or any AI company. It borrows the phrase, nothing else, and is not connected to other projects with a similar name.
 
@@ -49,14 +49,27 @@ While it works, it tells you what is going on in pictures you can follow, for ex
 
 ### When it stops and asks you
 
-| | One agent | Small team | Team |
-| --- | --- | --- | --- |
-| Agents at once | 1 | 2 | 3 |
-| Agent runs in total | 6 | 14 | 26 |
-| Working time | 60 min | 120 min | 180 min |
-| Tasks | 2 | 5 | 9 |
+| | Solo | Small | Team | Large | Mega |
+| --- | --- | --- | --- | --- | --- |
+| Agents at once | 1 | 2 | 3 | up to 8 | up to 20 |
+| Agent runs in total | 6 | 14 | 26 | 80 | 240 |
+| Working time | 60 min | 120 min | 180 min | 300 min | 480 min |
+| Tasks | 2 | 5 | 9 | 24 | 60 |
 
-It also stops when one task has had 3 review rounds, 4 builders, 3 failed checks in a row or 3 clashes; when the code goes in circles; when the same problem comes back 3 times; and when 3 agents in a row fail.
+It picks the smallest size that fits. **Large and Mega start only if you ask for them** ("use a big team", "zerg it") and say yes to the cost.
+
+It also stops when one task has had 3 review rounds, 4 builders, 3 failed checks in a row or 3 clashes; when the code goes in circles; when the same problem comes back 3 times; and when 3 agents in a row, or half of the last 10, fail.
+
+### Big teams
+
+A big team is good at many separate things: 20 levels, 30 items, or several small prototypes to choose from. It is bad at one hard problem, and no study we found shows that 20 agents build better software than 3. So a big team
+
+- starts with 3 agents and grows only as parts are finished,
+- stops after the first part so you can look at the real price, then checks in every 40 or 60 runs,
+- sets a stuck task aside and lets the others go on,
+- starts no more agents when your computer is short of memory, processor or disk space.
+
+You can name a number, up to 16 for Large and 64 for Mega. Your coding tool may allow fewer.
 
 **This is a safety net, not a hard cap on your bill.** Most agents do not report their real cost, so the skill counts runs and time. The script refuses to go past a limit, but it depends on your agent using it and on the agent not answering the question for you. Set a spending limit with your AI provider as well.
 
@@ -66,7 +79,7 @@ The streams were great entertainment and a fine stress test. These are reported 
 
 | On stream | Here |
 | --- | --- |
-| As many as 53 agents ran at once, with PC crashes reported. [DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions), [Virtual Uncle](https://virtualuncle.com/xqc-vibe-coding-roblox-claude/) | 1 to 3 at once |
+| As many as 53 agents ran at once, with PC crashes reported. [DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions), [Virtual Uncle](https://virtualuncle.com/xqc-vibe-coding-roblox-claude/) | 1 to 3 at once by default. Bigger teams grow step by step and wait when the computer is overloaded |
 | A Claude usage meter showed US$8,215.37 in extra spending. How much he paid himself is unknown. [Service Road](https://serviceroad.ca/blog/xqc-ai-agents-cost-and-lessons/) | Everything freezes at the limit until you decide |
 | Some agents worked on old versions of the game, until he learned about Git. [DataCamp](https://www.datacamp.com/blog/lessons-from-xqc-vibe-coding-sessions) | Every part is brought up to date before review |
 | He was describing a bug, then noticed he was running the old build. [Learn Vibe Coding From xQc](https://vibecodelikexqc.com/lessons) | The app shows its version number |
@@ -75,7 +88,7 @@ The streams were great entertainment and a fine stress test. These are reported 
 
 ## Is this based on research?
 
-Yes, with limits. [evidence.md](skills/swarm-it/references/evidence.md) lists each study, what it found and what it does not show. In short: teams help when work splits cleanly and hurt when it does not, a handful of agents is enough, review eats the most tokens, and most of the gain comes in the first rounds. The mute rule is a design choice that no study has tested directly.
+Yes, with limits. [evidence.md](skills/swarm-it/references/evidence.md) lists each study, what it found and what it does not show. In short: teams help when work splits cleanly and hurt when it does not, a handful of agents is usually enough, review eats the most tokens, and most of the gain comes in the first rounds. The mute rule is a design choice that no study has tested directly.
 
 ## Inside
 
@@ -83,7 +96,7 @@ Yes, with limits. [evidence.md](skills/swarm-it/references/evidence.md) lists ea
 skills/swarm-it/
   SKILL.md              what the coordinator follows
   scripts/swarm.mjs     limits, worktrees, review ledger, versions (no dependencies)
-  references/           story, briefs, ready splits, evidence
+  references/           story, briefs, ready splits, big teams, evidence
 tests/swarm.test.mjs    node --test tests/swarm.test.mjs
 ```
 
